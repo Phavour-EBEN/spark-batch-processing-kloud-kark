@@ -1,0 +1,21 @@
+# Secrets: the brief says no secret is written down anywhere except .env
+.env
+
+# Python and Jupyter clutter
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Accidental local Spark outputs (real data lives in Docker volumes, not here)
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Scratch space for throwaway experiments
+work/scratch/
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
