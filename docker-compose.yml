@@ -1,0 +1,116 @@
+# Kloud Kart history lab: one ordinary machine, no cloud.
+#
+#   cp .env.example .env          # then set JUPYTER_TOKEN to your own value
+#   docker compose up -d          # Jupyter + Spark (local mode) + Iceberg jar
+#   docker compose logs spark     # prints the Jupyter URL
+#
+# Spark UI:            http://localhost:${SPARK_UI_PORT:-4040} (while a session runs)
+# Spark history UI:    docker compose --profile history up -d spark-history
+#                      then http://localhost:${HISTORY_PORT:-18080}
+# The analyst's Pandas script, under the laptop's 2 GB limit:
+#                      docker compose --profile baseline run --rm pandas
+#
+# Your code, notebooks and reports live in ./work (WORK_DIR), a folder on your
+# disk. The generated history (/home/jovyan/data) and the Iceberg warehouse and
+# Spark event logs (/home/jovyan/lake) live in Docker volumes instead: bind
+# mounts are very slow for thousands of small files on Windows and macOS, and
+# that slowness would pollute every measurement. Browse them from JupyterLab
+# or a container shell. "docker compose down -v" deletes them.
+# Limits are pinned so every learner measures on the same "laptop":
+# Spark gets 4 CPUs / 6 GB, the Pandas baseline 2 CPUs / 2 GB, no swap.
+
+x-image: &image quay.io/jupyter/pyspark-notebook:2026-07-13   # Spark 4.1.2, Scala 2.13, Java 21
+
+services:
+  # One-shot: puts the Iceberg Spark runtime jar in a shared volume and
+  # creates the work folders. Re-runs are no-ops once the jar is present.
+  iceberg-jar:
+    image: *image
+    user: "0"
+    environment:
+      ICEBERG_JAR: iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+      ICEBERG_URL: https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/1.11.0
+    volumes:
+      - iceberg-jars:/opt/iceberg
+      - kk-data:/home/jovyan/data
+      - kk-lake:/home/jovyan/lake
+    entrypoint: ["python", "-c"]
+    command:
+      - |
+        import hashlib, os, urllib.request
+        jar = os.environ["ICEBERG_JAR"]; url = os.environ["ICEBERG_URL"]
+        dst = "/opt/iceberg/" + jar
+        for d in ("data", "lake", "lake/warehouse", "lake/spark-events"):
+            os.makedirs("/home/jovyan/" + d, exist_ok=True)
+            os.chown("/home/jovyan/" + d, 1000, 100)
+        if not os.path.exists(dst):
+            want = urllib.request.urlopen(f"{url}/{jar}.sha1").read().decode().split()[0]
+            urllib.request.urlretrieve(f"{url}/{jar}", dst + ".part")
+            got = hashlib.sha1(open(dst + ".part", "rb").read()).hexdigest()
+            assert got == want, f"checksum mismatch: {got} != {want}"
+            os.rename(dst + ".part", dst)
+        print("iceberg runtime ready:", dst, os.path.getsize(dst), "bytes")
+    restart: "no"
+
+  # JupyterLab with PySpark. Spark runs in local mode inside this container,
+  # so the container limits below ARE the cluster.
+  spark:
+    image: *image
+    depends_on:
+      iceberg-jar:
+        condition: service_completed_successfully
+    environment:
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:?set JUPYTER_TOKEN in .env}
+      COHORT: ${COHORT:-}
+    ports:
+      - "127.0.0.1:${JUPYTER_PORT:-8888}:8888"
+      - "127.0.0.1:${SPARK_UI_PORT:-4040}:4040"
+      - "127.0.0.1:${SPARK_UI_PORT_2:-4041}:4041"   # a second session gets 4041
+    volumes:
+      - ${WORK_DIR:-./work}:/home/jovyan/work
+      - kk-data:/home/jovyan/data
+      - kk-lake:/home/jovyan/lake
+      - iceberg-jars:/opt/iceberg:ro
+      - ./spark-defaults.conf:/usr/local/spark/conf/spark-defaults.conf:ro
+      - ./generate_history.py:/home/jovyan/tools/generate_history.py:ro
+    cpus: 4
+    mem_limit: 6g
+    memswap_limit: 6g
+    shm_size: 1g
+
+  # The analyst's laptop: same image, 2 GB and 2 CPUs, no swap. Exit code 137
+  # means the kernel killed the process for running out of memory.
+  pandas:
+    image: *image
+    profiles: ["baseline"]
+    working_dir: /home/jovyan/work
+    volumes:
+      - ${WORK_DIR:-./work}:/home/jovyan/work
+      - kk-data:/home/jovyan/data:ro
+      - ./analyst_promo_report.py:/home/jovyan/baseline/analyst_promo_report.py:ro
+    entrypoint: ["python"]
+    command: ["/home/jovyan/baseline/analyst_promo_report.py",
+              "--data", "/home/jovyan/data/${BASELINE_DATASET:-history}", "--out", "/home/jovyan/work/baseline_report.csv"]
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+
+  # Spark history server: the Spark UI for jobs that have finished.
+  spark-history:
+    image: *image
+    profiles: ["history"]
+    volumes:
+      - kk-lake:/home/jovyan/lake:ro
+    environment:
+      SPARK_HISTORY_OPTS: -Dspark.history.fs.logDirectory=file:///home/jovyan/lake/spark-events -Dspark.history.ui.port=18080
+      SPARK_NO_DAEMONIZE: "1"
+    entrypoint: ["/usr/local/spark/sbin/start-history-server.sh"]
+    ports:
+      - "127.0.0.1:${HISTORY_PORT:-18080}:18080"
+    cpus: 1
+    mem_limit: 1g
+
+volumes:
+  iceberg-jars:
+  kk-data:
+  kk-lake:
