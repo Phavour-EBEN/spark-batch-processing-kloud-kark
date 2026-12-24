@@ -2,10 +2,15 @@
 
 - **Scope:** every raw export written by the generator (clickstream, order exports, product catalogue,
   promotion calendar, Finance's correction list), 1 Oct 2024 – 30 Sep 2026.
-- **Evidence so far:** the development copy (cohort `cohort_1`, scale 0.02, about 2% of full volume).
-  Numbers below are from that copy unless marked otherwise; they are replaced with full-history numbers
-  once the full history is generated and the pipeline has run. Every count is reproducible from
-  `notebooks/01_profile.ipynb` (cell ids such as **B5** below) and `tools/inventory.py`.
+- **Evidence so far:**
+  - **content checks** (clocks, statuses, discounts, duplicates) on the development copy (cohort
+    `cohort_1`, scale 0.02, about 2% of full volume), in `notebooks/01_profile.ipynb` (cell ids such as
+    **B5** below);
+  - **file-level checks on the full history** (cohort `cohort_1`, scale 1.0, generated 2026-12-24:
+    107,493,893 events, 9,255 Parquet files, 2.16 GB): every file's schema, row counts per source and per
+    export, with `tools/inventory.py`, plus a direct count of events outside the history's dates.
+  - Numbers are from the dev copy unless marked **full**. The content checks are re-run on the full
+    history by the pipeline before its numbers are reported.
 - **Status of fixes:** the curated pipeline is not built yet. "What I did about it" states the
   handling the pipeline will implement and the ADR that will record it; it becomes "done, verified by …"
   as each piece lands.
@@ -26,7 +31,8 @@ would not settle that argument; they would **tilt it**, in both directions at on
   and the order exports silently changed the type of the customer id, which can fail a load or corrupt
   customer ids without an error (F-07).
 - Three are **medium or low**: four days of clickstream sent twice (F-08), events filed by arrival
-  date instead of event date (F-09), and sessions that run past the last day of the history (F-10).
+  date instead of event date (F-09), and browsing sessions that cross midnight at the edges of the
+  history and of each platform (F-10).
 
 Every raw row is accounted for below. All rows that do not reach the curated tables are exact
 duplicates or invalid corrections; no genuine event or order line is dropped.
@@ -47,44 +53,46 @@ hand the budget argument to the wrong department.
 | F-07 Silent order-schema change | **unknown**: customer ids become wrong or empty | either |
 | F-08 Clickstream sent twice | traffic inflated for 9–12 Feb 2026 | either |
 | F-09 Arrival date ≠ event date | a monthly rerun gets the month **incomplete** and keeps a slice of the next | either |
-| F-10 Events after the last day | small spill into a day outside the history | negligible |
+| F-10 Sessions crossing midnight at the edges | 670 events fall just before or after a period's first or last day | negligible |
 
 ## Reconciliation
 
-Raw exports to curated tables (dev copy). The "curated" rows are the expected result of the handling
-described in the findings; the pipeline's actual counts replace them and must match.
+Raw exports to curated tables. The "curated" rows are the expected result of the handling described
+in the findings; the pipeline's actual counts replace them and must match. The **full** column comes
+from the full history's file-level inventory; full-history rows marked † still need the key-level check
+the pipeline runs (for example, that every re-exported line really has an earlier copy).
 
 ### Shopper events
 
-| Stage | Rows | Delta | Reason |
-|---|---|---|---|
-| Old-platform event files (Oct 2024 – Jul 2025) | 713,521 | | 10 monthly files |
-| New-platform event files (Jul 2025 – Sep 2026) | 1,451,552 | | 9,188 daily and 15-minute files, incl. one re-send file |
-| **All raw events** | **2,165,073** | | |
-| Exact duplicates removed (same `event_id`, identical content) | 2,156,831 | −8,242 | F-08: events of 9–12 Feb 2026 sent a second time |
-| **Curated events (expected)** | **2,156,831** | | equals the number of events the generator reports writing |
-| Events dated 1 Oct 2026 (after the history ends) | not yet counted | | F-10: kept, by an explicit rule; to be counted |
+| Stage | Dev rows | Full rows | Full delta | Reason |
+|---|---|---|---|---|
+| Old-platform event files (Oct 2024 – Jul 2025) | 713,521 | 35,338,244 | | dev 10 / full 30 monthly files |
+| New-platform event files (Jul 2025 – Sep 2026) | 1,451,552 | 72,585,144 | | 9,199 daily and 15-minute files (full), incl. one re-send file |
+| **All raw events** | **2,165,073** | **107,923,388** | | |
+| Exact duplicates removed (same `event_id`, identical content) | 2,156,831 | 107,493,893 | −429,495 | F-08: events of 9–12 Feb 2026 sent a second time (dev −8,242) |
+| **Curated events (expected)** | **2,156,831** | **107,493,893** | | equals the number of events the generator reports writing, in both copies |
+| of which dated outside 1 Oct 2024 – 30 Sep 2026 | not counted | 583 | 0 | F-10: 113 before the start, 470 after the end; kept and flagged, not dropped |
 
 ### Order lines
 
-| Stage | Rows | Delta | Reason |
-|---|---|---|---|
-| Order exports, old format (numeric customer id, 9 monthly exports) | 31,961 | | |
-| Order exports, new format (text customer id, 16 monthly exports) | 74,062 | | F-07 |
-| **All raw order lines** | **106,023** | | 25 monthly exports |
-| Older copy of each re-exported November 2025 line removed | 101,727 | −4,296 | F-02: the re-export of 5 Jan 2026 replaces the export of 2 Dec 2025; the later copy carries the final status |
-| **Curated order lines (expected)** | **101,727** | | 57,909 distinct orders |
+| Stage | Dev rows | Full rows | Full delta | Reason |
+|---|---|---|---|---|
+| Order exports, old format (numeric customer id, 9 monthly exports) | 31,961 | 1,594,772 | | |
+| Order exports, new format (text customer id, 16 monthly exports) | 74,062 | 3,715,518 | | F-07 |
+| **All raw order lines** | **106,023** | **5,310,290** | | 25 monthly exports |
+| Older copy of each re-exported November 2025 line removed | 101,727 | 5,089,479 † | −220,811 | F-02: the re-export of 5 Jan 2026 replaces the export of 2 Dec 2025 (both hold 220,811 lines); the later copy carries the final status (dev −4,296) |
+| **Curated order lines (expected)** | **101,727** | **5,089,479 †** | | dev: 57,909 distinct orders |
 
 ### Reference data and corrections
 
-| Stage | Rows | Delta | Reason |
-|---|---|---|---|
-| Product catalogue | 1,200 | 0 | |
-| Promotion calendar | 74 | 0 | no overlapping windows, every hero product exists |
-| Finance correction list, raw | 35 | | |
-| Exact duplicate correction rows removed | 33 | −2 | F-06: KK-1039424 line 2 and KK-1039427 line 1 appear twice |
-| Corrections pointing at no existing order line | 28 | −5 | F-06: five "customer complaint refund" rows; quarantined, reported to Finance |
-| **Corrections applied (expected)** | **28** | | all for FS2603A app lines; GHS 2,209.00 of discount restored |
+| Stage | Dev rows | Full rows | Delta (dev) | Reason |
+|---|---|---|---|---|
+| Product catalogue | 1,200 | 1,200 | 0 | |
+| Promotion calendar | 74 | 74 | 0 | no overlapping windows, every hero product exists |
+| Finance correction list, raw | 35 | 1,891 | | |
+| Exact duplicate correction rows removed | 33 | † | −2 | F-06: KK-1039424 line 2 and KK-1039427 line 1 appear twice |
+| Corrections pointing at no existing order line | 28 | † | −5 | F-06: five "customer complaint refund" rows; quarantined, reported to Finance |
+| **Corrections applied (expected)** | **28** | **†** | | dev: all for FS2603A app lines; GHS 2,209.00 of discount restored |
 
 ## Findings, ranked by risk
 
@@ -125,8 +133,8 @@ distort, by how much, and whether anything would warn a reader that the number i
   (**B1**); 4,296 keys have two copies, and all of them are in exactly those two exports. A line-by-line
   comparison of the two copies showed which columns differ: status changed on 563 lines (pending →
   delivered 511, pending → cancelled 33, pending → returned 19); nothing else except `exported_at`.
-- **Scale:** 4,296 lines, the whole of November 2025, the month of **Black Friday**, the largest
-  promotion of the year.
+- **Scale:** 4,296 lines (dev); **full: 220,811 lines**, both exports exactly the same size. The whole
+  of November 2025, the month of **Black Friday**, the largest promotion of the year.
 - **Effect on the client's number:** counted as is, November orders and revenue are **doubled**, and
   Black Friday 2025 looks about twice as successful as it was. That is the single strongest piece of
   evidence Marketing could cite, and it would be false.
@@ -205,7 +213,8 @@ distort, by how much, and whether anything would warn a reader that the number i
   different number range).
 - **How I detected it:** compared the row count with the distinct row count, then joined the list to
   the order lines and kept the corrections with no matching line (**C**).
-- **Scale:** 7 of 35 rows (20%).
+- **Scale:** 7 of 35 rows (20%) in the dev copy; the full list has **1,891 rows**, to be checked the
+  same way by the pipeline.
 - **Effect on the client's number:** applied blindly, the duplicates deduct the same discount twice, and
   the five refunds deduct money from orders that were never placed. Promotions look worse than they were,
   which supports Finance, and it would be Finance's own list doing it.
@@ -222,7 +231,8 @@ distort, by how much, and whether anything would warn a reader that the number i
 - **How I detected it:** the inventory groups every file by its Parquet schema and found two schemas
   among the 25 order exports (9 numeric, 16 text). All 74,062 new-format values match the pattern
   `C` + 7 digits (**B0**), so the conversion is safe.
-- **Scale:** every order line.
+- **Scale:** every order line; **full:** the same 9 / 16 split of the 25 exports, 1,594,772 lines in the
+  old format and 3,715,518 in the new.
 - **Effect on the client's number:** reading all exports with one schema either fails, or (worse) a
   count still succeeds, because a count only reads file summaries. **I demonstrated this (cell 2b): a
   count with the wrong schema returned 74,062 rows without error; the failure only appeared when the
@@ -240,7 +250,8 @@ distort, by how much, and whether anything would warn a reader that the number i
 - **How I detected it:** counted copies per `event_id` (**A4**): 8,242 ids appear twice; one copy sits in
   the normal folders (10–15 Feb), the other in the re-send file; every pair is identical in every column.
   The reconciliation confirms it: events on disk minus events generated = 8,242 = the re-send file.
-- **Scale:** 8,242 events (0.4%), concentrated in four days.
+- **Scale:** 8,242 events (0.4%) in dev; **full: 429,495 events (0.4%)**, exactly the size of the
+  re-send file, concentrated in four days.
 - **Effect on the client's number:** views and cart adds for those days are inflated. If those days serve
   as "ordinary days" for comparison, the baseline is too high and lift too low; if a promotion falls in
   them, its traffic is overstated and its conversion understated.
@@ -266,23 +277,33 @@ distort, by how much, and whether anything would warn a reader that the number i
   rerun (it is still picked up by a full rebuild). The maximum lateness is measured on the full history
   and the margin set above it.
 
-### F-10: Events after the last day of the history — Severity: Low
+### F-10: Browsing sessions that cross midnight at the edges of the history and of each platform — Severity: Low
 
-- **What it is:** a handful of events are dated 1 Oct 2026, after the history's end (30 Sep 2026):
-  browsing sessions that started on the evening of 30 September and ran past midnight.
-- **How I detected it:** first and last event time per era (**A2**).
-- **Scale:** small; to be counted.
-- **Effect on the client's number:** negligible for promotions; it matters only for exact day totals and
-  for "every row reconciles".
-- **What I did about it:** planned: keep them (they are genuine) and state the rule; promotion and daily
-  reporting cover 1 Oct 2024 – 30 Sep 2026 by event date.
+- **What it is:** a few events fall just outside the dates they "should" have: sessions that were still
+  running at midnight when a period began or ended.
+  - **113 events on 30 Sep 2024, 23:19–23:59**, before the history starts (filed in a `month=09` folder,
+    and in the October files);
+  - **470 events on 1 Oct 2026, up to 00:25**, after the history ends;
+  - **87 events on 13 Jul 2025 from 23:16**, on the cut-over weekend, just before the new platform's
+    first day.
+- **How I detected it:** first and last event time per era on the dev copy (**A2**) showed the end; the
+  full-history inventory found two folders the dev copy did not have (`year=2024/month=09`,
+  `ingest_date=2025-07-13`), and a direct count of event times outside the expected dates gave the
+  figures above. A 2% sample shows about 2 of those 113 events, and here showed none: rare edge cases only
+  appear in the full data.
+- **Scale (full):** 670 events of 107 million (0.0006%).
+- **Effect on the client's number:** negligible for promotions; it matters for exact day totals, for
+  which day the cut-over weekend's events belong to, and for "every row reconciles".
+- **What I did about it:** planned: keep them (they are genuine), flag events outside 1 Oct 2024 –
+  30 Sep 2026, and state the rule: promotion and daily reporting cover 1 Oct 2024 – 30 Sep 2026 by event
+  date; the cut-over days stay excluded from "ordinary days".
 - **Residual risk:** none.
 
 ## Looked wrong, is not wrong
 
 | Apparent problem | Why it looks wrong | Why it is actually fine |
 |---|---|---|
-| No events at all on 12–13 Jul 2025 | Two days with zero traffic in a busy storefront | The platform cut-over weekend: old platform ends 11 Jul, new starts 14 Jul (**A2**). Real, but these two days must be **excluded from "ordinary days"** when computing lift |
+| Almost no events on 12–13 Jul 2025 | Two days with (nearly) zero traffic in a busy storefront | The platform cut-over weekend: old platform ends 11 Jul, new starts 14 Jul (**A2**). 12 July has no events at all; 13 July has only 87 (full), all after 23:16, from sessions running into the new platform's first day (F-10). Real, but these two days must be **excluded from "ordinary days"** when computing lift |
 | 240 order lines with price 0 and promo code `FREEGIFT` | Free lines; the code is not in the promotion calendar | Genuine free gifts: the only zero-priced lines and the only code outside the calendar (**B3**). Not a promotion; they carry no revenue and no discount |
 | Customer 100001 buys 20–200 units per line | 728 lines, 79,755 units, GHS 38.9 million gross; the next customer is GHS 137,242 | A **reseller** (business customer), not a data error. Kept. Because its large orders can land inside or outside a two-hour window by chance, promotion results are reported **with and without** it; its share of revenue is still to be measured |
 | One fashion product has 13.5% of all events | A single product dominating traffic looks like a loop or a bot | The head of a normal long-tail popularity curve; the flagship smartphone is second at 10.8% (**A8**). Real behaviour. It is a performance concern (uneven work), handled in the design, not a data problem |
@@ -301,7 +322,7 @@ distort, by how much, and whether anything would warn a reader that the number i
 - **The reseller's share of total revenue**, and how many promotions its orders fall inside.
 - **Exact start and end of the app clock problem** (F-01): established to the month; the day is set on
   the full history.
-- **The number of events dated 1 Oct 2026** (F-10).
-- **Whether all findings hold at full volume.** The dev copy is a 2% sample from the same generator and
-  seed; the full history is re-inventoried and every check re-run before the pipeline numbers are
-  reported.
+- **Whether the content findings hold at full volume.** The file-level findings are confirmed on the
+  full history (F-02, F-07, F-08 and the reconciliation above). The content checks (app clock, pending,
+  missing discounts, correction list) were run on the 2% dev copy only; the pipeline re-runs each of them
+  on the full history before its numbers are reported.
