@@ -1,0 +1,4 @@
+reading 9,198 files from /home/jovyan/data/dev/clickstream
+reading 25 files from /home/jovyan/data/dev/orders
+loaded 2,165,073 events and 106,023 order lines in 253s
+wrote 74 promotions to /home/jovyan/work/baseline/dev_run3/report.csv in 266s

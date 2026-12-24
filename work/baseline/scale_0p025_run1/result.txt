@@ -1,0 +1,8 @@
+exit_code=0
+oom_killed=false
+started=2026-12-24T13:58:48.157289929Z
+finished=2026-12-24T14:00:07.034529244Z
+wall_s=81.3
+peak_anon_mib=1465
+peak_kernel_mib=1788
+samples=35

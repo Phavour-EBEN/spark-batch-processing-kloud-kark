@@ -1,0 +1,1 @@
+reading 9,229 files from /home/jovyan/data/history/clickstream

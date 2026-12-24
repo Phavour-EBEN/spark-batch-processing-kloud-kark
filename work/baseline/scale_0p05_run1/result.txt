@@ -1,0 +1,8 @@
+exit_code=137
+oom_killed=true
+started=2026-12-24T13:27:41.274022887Z
+finished=2026-12-24T13:28:49.060154662Z
+wall_s=70.6
+peak_anon_mib=2006
+peak_kernel_mib=2025
+samples=31

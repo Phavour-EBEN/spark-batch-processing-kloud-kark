@@ -1,0 +1,1 @@
+reading 9,199 files from /home/jovyan/data/scale_0p05/clickstream
