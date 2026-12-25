@@ -23,7 +23,6 @@ import argparse
 import csv
 import glob
 import os
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -113,12 +112,19 @@ def read_parquet(spark, root, schema, rel_paths):
             .option("recursiveFileLookup", "true")      # no partition columns guessed from folder names
             .option("pathGlobFilter", "*.parquet")
             .parquet(*folders)
-            .withColumn("_source_file",
-                        F.regexp_replace(F.col("_metadata.file_path"), rf"^.*?{re.escape(root)}/", "")))
+            # path relative to the data root. Plain string functions, not a regex: same values,
+            # less CPU per row (runtime_report.md, cost breakdown)
+            .withColumn("_source_file", F.expr(
+                f"substr(_metadata.file_path, instr(_metadata.file_path, '{root}/') + {len(root) + 1})")))
 
 
-def date_from_path(pattern):
-    return F.to_date(F.regexp_extract("_source_file", pattern, 1))
+def path_value(key, length):
+    """The `length` characters after `key` in _source_file, e.g. path_value('ingest_date=', 10)."""
+    return F.substring(F.substring_index("_source_file", key, -1), 1, length)
+
+
+def date_from_path(key):
+    return F.to_date(path_value(key, 10))
 
 
 def build_tables(spark, root, inventory, run_id):
@@ -128,12 +134,11 @@ def build_tables(spark, root, inventory, run_id):
 
     legacy = read_parquet(spark, root, LEGACY_EVENTS, files("clickstream_legacy", 1))
     legacy = legacy.withColumn("_arrival_date", F.make_date(
-        F.regexp_extract("_source_file", r"year=(\d{4})", 1).cast("int"),
-        F.regexp_extract("_source_file", r"month=(\d{2})", 1).cast("int"), F.lit(1)))
+        path_value("year=", 4).cast("int"), path_value("month=", 2).cast("int"), F.lit(1)))
     tables["clickstream_legacy"] = (legacy, [P.months("_arrival_date")], "_arrival_date")
 
     platform = read_parquet(spark, root, PLATFORM_EVENTS, files("clickstream_platform", 1))
-    platform = platform.withColumn("_arrival_date", date_from_path(r"ingest_date=(\d{4}-\d{2}-\d{2})"))
+    platform = platform.withColumn("_arrival_date", date_from_path("ingest_date="))
     tables["clickstream_platform"] = (platform, [P.months("_arrival_date")], "_arrival_date")
 
     # one order table: v1's numeric customer_id becomes text, which loses nothing; turning
@@ -147,7 +152,7 @@ def build_tables(spark, root, inventory, run_id):
     orders = parts[0]
     for df in parts[1:]:
         orders = orders.unionByName(df)
-    orders = orders.withColumn("_export_date", date_from_path(r"export_date=(\d{4}-\d{2}-\d{2})"))
+    orders = orders.withColumn("_export_date", date_from_path("export_date="))
     tables["order_lines"] = (orders, [P.months("_export_date")], "_export_date")
 
     tables["products"] = (read_parquet(spark, root, PRODUCTS, files("products", 1)), [], None)

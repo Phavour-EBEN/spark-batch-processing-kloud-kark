@@ -142,3 +142,29 @@ hours on the same weekday** in the surrounding weeks, on days without any promot
   step; changing it rebuilds gold from silver in minutes, without touching history.
 - **Marketing or Finance challenging a promotion's number:** every figure decomposes into its
   window, its comparison days and its outcome columns.
+
+## Dated notes
+
+The decision stands; these notes record how it was implemented once the full history was seen.
+
+- **2026-12-25: the clock period's edges (Time).** On the full history the app clock was one
+  hour fast from true midnight 1 March 2025 to true midnight 1 May 2026. At the start the
+  recorded hour 1 Mar 2025 00:00–01:00 is empty (the clock jumped forward), so the edge is
+  clean. At the end the recorded hour 1 May 2026 00:00–01:00 happened twice: late orders truly
+  placed 30 Apr 23:xx and on-time orders truly placed 1 May 00:xx. The recorded time cannot tell
+  them apart, so in that hour each app order is judged by its purchase event, the reference
+  clock: recorded at least 30 minutes after its purchase click → moved one hour earlier. The
+  first full build without this rule left 42 of 1,244,873 app orders an hour late, and the
+  build's clock check stopped it from going live; with the rule, 0. Order KK-1027006 (placed
+  31 Oct 23:20, recorded 1 Nov 00:20, delivered in the October export) shows the exporter
+  itself used true time, which supports the correction.
+- **2026-12-25: event prices are stored in whole pesewas (View / cart add / purchase).** The
+  definition said "prices in cedis (new platform ÷ 100)". Silver now stores event prices as
+  `price_pesewas`, a whole number: the new platform's value as delivered, and the old platform's
+  cedis × 100, rounded. One unit across both platforms, as decided, but an integer: exact, and
+  the cost breakdown showed the decimal division cost about 1.3 µs per event, roughly 90 s of a
+  full build (runtime_report.md). Cedis are shown only where a person reads them, in gold and
+  reports (÷ 100). Order-line money (unit price, discount, revenue) stays in decimal cedis,
+  because that is where revenue is added up and where Finance's corrections arrive. The column
+  was changed by a schema migration (work/tools/migrate_001_event_price.py), not by rebuilding:
+  earlier table versions keep their old column and can still be read.

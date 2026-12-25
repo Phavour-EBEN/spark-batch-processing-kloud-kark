@@ -3,7 +3,7 @@
 ADR-001 (layers), ADR-002 (definitions), ADR-003 (duplicates, corrections, traceability).
 Reads only bronze. Each rule below names the finding it handles.
 
-  events        one vocabulary, prices in cedis, one way to write "anonymous", UTC instants (F-04);
+  events        one vocabulary, prices in whole pesewas, one way to write "anonymous", UTC instants (F-04);
                 re-sent copies removed only when identical to the first copy (F-08)
   order_lines   latest export of each line wins (F-02); customer id as a number (F-07);
                 app clock moved back one hour inside the affected period (F-01);
@@ -21,14 +21,18 @@ import time
 from pyspark.sql import Window, functions as F
 from pyspark.sql.functions import partitioning as P
 
-from common import AuditFailed, MONEY, Run, get_spark, namespace, promote, stage
+from common import AuditFailed, Run, get_spark, namespace, promote, stage
 
-# F-01: app orders recorded one hour late, by recorded order time in [FROM, UNTIL).
-# Set from dev bronze on 2026-12-25: every app order recorded 2025-03-01 .. 2026-04-30 is
-# 3,605-3,659 s after its last purchase event; on the days either side 5-59 s; no day mixes
-# both. To be confirmed on the full history; the clock check below re-tests it on every build.
+# F-01: the app clock ran one hour fast from true midnight 1 Mar 2025 to true midnight
+# 1 May 2026. Found on dev bronze (2026-12-25), edges confirmed on the full history: the
+# recorded hour 1 Mar 2025 00:00-01:00 is empty (the clock jumped forward), and the recorded
+# hour 1 May 2026 00:00-01:00 happened twice: late orders truly placed 30 Apr 23:xx and on-time
+# orders truly placed 1 May 00:xx. In that doubled hour the recorded time cannot tell them
+# apart, so each order is judged by its purchase event, the reference clock (ADR-002).
+# The clock check in check_all() re-tests the whole rule on every build.
 APP_CLOCK_LATE_FROM = "2025-03-01 00:00:00"
 APP_CLOCK_LATE_UNTIL = "2026-05-01 00:00:00"
+DOUBLED_HOUR_END = "2026-05-01 01:00:00"
 
 # F-04 / ADR-002: one event vocabulary across both storefronts. Unknown names fail the build.
 EVENT_TYPES = {
@@ -40,6 +44,20 @@ EVENT_TYPES = {
 
 LINE_KEY = ["order_id", "line_no"]
 LINE_MONEY = "decimal(14,2)"
+IDS_PER_PARTITION = 250_000
+
+
+def repeated_ids(df, col, rows):
+    """Ids of `col` that appear more than once.
+
+    Event ids are almost all unique, so Spark's usual pre-aggregation inside each task merges
+    nothing and only builds a huge in-memory table that spills to disk (runtime_report.md,
+    tuning step 2). Spreading the ids by hash into partitions of ~250,000 first means the
+    counting happens after the shuffle, in pieces that fit in memory.
+    """
+    parts = max(8, rows // IDS_PER_PARTITION)
+    return (df.select(col).repartition(parts, col)
+              .groupBy(col).count().where("count > 1").select(col))
 
 
 def describe(spark, text):
@@ -59,18 +77,20 @@ def unify_events(spark, bronze):
             "event_id", "session_id", customer.alias("customer_id"), "product_id",
             F.try_element_at(vocab(platform), F.col("event_type")).alias("event_type"),
             F.col("event_type").alias("event_type_raw"),
-            ts.alias("event_ts"), price.alias("price_ghs"),
+            ts.alias("event_ts"), price.alias("price_pesewas"),
             "device", "city", "referrer", "order_id", app_version.alias("app_version"),
             F.lit(platform).alias("platform"), "_source_file", "_arrival_date")
 
     legacy = shape("clickstream_legacy", "legacy",
                    ts=F.col("event_ts").cast("timestamp"),   # wall clock read as UTC: Ghana is UTC+0
-                   price=F.round("price_ghs", 2).cast(MONEY),
+                   # cedis -> whole pesewas. Event prices stay integers: exact, and far cheaper
+                   # per row than decimal division (runtime_report.md, cost breakdown; ADR-002 note)
+                   price=F.round(F.col("price_ghs") * 100).cast("long"),
                    customer=F.col("customer_id"),            # anonymous already empty
                    app_version=F.lit(None).cast("string"))
     platform = shape("clickstream_platform", "platform",
                      ts=F.col("event_ts"),
-                     price=(F.col("price_pesewas").cast("decimal(16,0)") / 100).cast(MONEY),
+                     price=F.col("price_pesewas"),
                      customer=F.when(F.col("customer_id") == 0, F.lit(None).cast("long"))
                                 .otherwise(F.col("customer_id")),
                      app_version=F.col("app_version"))
@@ -88,7 +108,7 @@ def build_events(spark, bronze, run_id, stats):
 
     # F-08: find the duplicated ids cheaply (only ids move), then handle only those rows
     describe(spark, "events - find event ids delivered more than once")
-    dup_ids = (events.groupBy("event_id").count().where("count > 1").select("event_id").cache())
+    dup_ids = repeated_ids(events, "event_id", stats["bronze.events"]).cache()
     stats["events.duplicated_ids"] = dup_ids.count()
 
     content = [c for c in events.columns if not c.startswith("_")]     # all but lineage
@@ -144,9 +164,19 @@ def build_order_lines(spark, bronze, run_id, stats):
 
     # F-01: app clock one hour late inside the period; the recorded time is kept
     recorded = F.col("order_ts").cast("timestamp")
-    late = ((F.col("channel") == "app")
-            & (recorded >= F.lit(APP_CLOCK_LATE_FROM).cast("timestamp"))
-            & (recorded < F.lit(APP_CLOCK_LATE_UNTIL).cast("timestamp")))
+    ts = lambda s: F.lit(s).cast("timestamp")
+    app = F.col("channel") == "app"
+    in_doubled_hour = app & (recorded >= ts(APP_CLOCK_LATE_UNTIL)) & (recorded < ts(DOUBLED_HOUR_END))
+    # purchase clicks around the doubled hour only: a tiny set, broadcast to every task
+    describe(spark, "orders - purchase clicks around the end of the app clock fault")
+    clicks = (unify_events(spark, bronze)
+              .where((F.col("event_type") == "purchase")
+                     & F.col("event_ts").between(ts("2026-04-30 22:00:00"), ts(DOUBLED_HOUR_END)))
+              .groupBy("order_id").agg(F.max("event_ts").alias("_click_ts")))
+    lines = lines.join(F.broadcast(clicks), "order_id", "left")
+    hour_after_click = (recorded.cast("long") - F.col("_click_ts").cast("long")) >= 1800
+    late = ((app & (recorded >= ts(APP_CLOCK_LATE_FROM)) & (recorded < ts(APP_CLOCK_LATE_UNTIL)))
+            | (in_doubled_hour & F.coalesce(hour_after_click, F.lit(False))))
     lines = lines.select(
         *LINE_KEY,
         F.when(F.col("_schema_version") == 2, F.substring("customer_id", 2, 7))
@@ -217,14 +247,15 @@ def check_all(spark, staged, stats):
     ev, ol = staged["events"], staged["order_lines"]
 
     describe(spark, "check - events")
-    r = ev.agg(F.count("*").alias("rows"), F.countDistinct("event_id").alias("ids"),
+    r = ev.agg(F.count("*").alias("rows"),
                F.sum(F.col("event_ts").isNull().cast("int")).alias("no_ts")).first()
     expected = stats["bronze.events"] - stats["events.removed_identical_copies"]
     stats["silver.events"] = r["rows"]
     if r["rows"] != expected:
         failures.append(f"events: {r['rows']:,} rows, expected bronze - removed = {expected:,}")
-    if r["ids"] != r["rows"]:
-        failures.append(f"events: {r['rows'] - r['ids']:,} event ids appear more than once")
+    repeated = repeated_ids(ev, "event_id", r["rows"]).count()
+    if repeated:
+        failures.append(f"events: {repeated:,} event ids appear more than once")
     if r["no_ts"]:
         failures.append(f"events: {r['no_ts']:,} rows without event time")
 

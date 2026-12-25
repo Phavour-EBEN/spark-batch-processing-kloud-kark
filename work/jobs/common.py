@@ -138,11 +138,19 @@ class AuditFailed(Exception):
     """A check on a staged table version failed; the live version was not changed."""
 
 
-def stage(df, table, run, reason, partitioned_by=()):
+# Settings every pipeline table carries. snappy instead of Iceberg's default zstd: compressing
+# was the largest per-row cost of a load, and snappy cut the write cost by about 40% for files
+# about 38% larger (runtime_report.md, cost breakdown). Stored on the table, so later writes and
+# the maintenance job's compaction use it too.
+TABLE_PROPERTIES = {"write.parquet.compression-codec": "snappy"}
+
+
+def stage(df, table, run, reason, partitioned_by=(), write_options=None):
     """Write `df` as the new version of `table` on a branch named after the run.
 
     Readers of the table see nothing of it until promote(). Returns the staged version as a
-    DataFrame, for the audit.
+    DataFrame, for the audit. `write_options` are Iceberg write options, e.g.
+    {"write-format": "parquet"}; none are used by default.
     """
     spark = df.sparkSession
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {table.rsplit('.', 1)[0]}")
@@ -151,9 +159,13 @@ def stage(df, table, run, reason, partitioned_by=()):
         if partitioned_by:
             create = create.partitionedBy(*partitioned_by)
         create.create()
+    props = ", ".join(f"'{k}' = '{v}'" for k, v in TABLE_PROPERTIES.items())
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ({props})")   # also fixes older tables
     branch = f"audit_{run.id}"
     spark.sql(f"ALTER TABLE {table} CREATE BRANCH {branch}")
     write = df.writeTo(f"{table}.branch_{branch}")
+    for key, value in (write_options or {}).items():
+        write = write.option(key, value)
     for key, value in run.snapshot_properties(reason).items():
         write = write.option(f"snapshot-property.{key}", value)
     write.overwrite(F.lit(True))
@@ -168,7 +180,7 @@ def promote(spark, table, run):
     spark.sql(f"ALTER TABLE {table} DROP BRANCH {branch}")
 
 
-def publish(df, table, run, reason, audit, partitioned_by=()):
+def publish(df, table, run, reason, audit, partitioned_by=(), write_options=None):
     """Replace `table` with `df`, but only if `audit(staged_df)` passes.
 
     1. stage: write the new version to a branch named after the run (invisible to readers);
@@ -178,7 +190,7 @@ def publish(df, table, run, reason, audit, partitioned_by=()):
     untouched. Returns whatever `audit` returns. Jobs that write several tables which must
     go live together call stage() for all, audit all, then promote() all.
     """
-    staged = stage(df, table, run, reason, partitioned_by)
+    staged = stage(df, table, run, reason, partitioned_by, write_options)
     result = audit(staged)
     promote(df.sparkSession, table, run)
     return result
