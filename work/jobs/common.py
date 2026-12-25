@@ -138,14 +138,11 @@ class AuditFailed(Exception):
     """A check on a staged table version failed; the live version was not changed."""
 
 
-def publish(df, table, run, reason, audit, partitioned_by=()):
-    """Replace `table` with `df`, but only if `audit(staged_df)` passes.
+def stage(df, table, run, reason, partitioned_by=()):
+    """Write `df` as the new version of `table` on a branch named after the run.
 
-    1. write the new version to a branch named after the run (invisible to readers);
-    2. run `audit` on the branch; it raises AuditFailed if a check fails;
-    3. fast-forward the table's main branch to it, in one atomic step, and drop the branch.
-    If the audit fails, the branch is kept so the bad version can be inspected, and main is
-    untouched. Returns whatever `audit` returns.
+    Readers of the table see nothing of it until promote(). Returns the staged version as a
+    DataFrame, for the audit.
     """
     spark = df.sparkSession
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {table.rsplit('.', 1)[0]}")
@@ -160,8 +157,28 @@ def publish(df, table, run, reason, audit, partitioned_by=()):
     for key, value in run.snapshot_properties(reason).items():
         write = write.option(f"snapshot-property.{key}", value)
     write.overwrite(F.lit(True))
-    result = audit(spark.table(f"{table}.branch_{branch}"))
+    return spark.table(f"{table}.branch_{branch}")
+
+
+def promote(spark, table, run):
+    """Make the run's staged version the live one (one atomic step) and drop its branch."""
+    branch = f"audit_{run.id}"
     ident = table.split(".", 1)[1]          # the procedure wants it without the catalog
     spark.sql(f"CALL lake.system.fast_forward('{ident}', 'main', '{branch}')")
     spark.sql(f"ALTER TABLE {table} DROP BRANCH {branch}")
+
+
+def publish(df, table, run, reason, audit, partitioned_by=()):
+    """Replace `table` with `df`, but only if `audit(staged_df)` passes.
+
+    1. stage: write the new version to a branch named after the run (invisible to readers);
+    2. run `audit` on the branch; it raises AuditFailed if a check fails;
+    3. promote: fast-forward the table's main branch to it and drop the branch.
+    If the audit fails, the branch is kept so the bad version can be inspected, and main is
+    untouched. Returns whatever `audit` returns. Jobs that write several tables which must
+    go live together call stage() for all, audit all, then promote() all.
+    """
+    staged = stage(df, table, run, reason, partitioned_by)
+    result = audit(staged)
+    promote(df.sparkSession, table, run)
     return result
