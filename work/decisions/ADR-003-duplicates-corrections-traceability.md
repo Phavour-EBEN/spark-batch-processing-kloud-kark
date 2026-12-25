@@ -80,6 +80,15 @@ removed them is in the code at the commit recorded in the run table, and the cou
 run table. Rejected corrections are copied to quarantine because someone (Finance) has to act on
 them.
 
+### Implementation note (2026-12-25)
+
+The run table is built as an **append-only log with two rows per run**: a `started` row when
+the run begins and a `succeeded` or `failed` row when it ends, sharing the run id; the end row
+carries the metrics and, on failure, the error. Rows are never updated. A run with a `started`
+row and no end row is a run that was killed. This carries out the decision above ("one row per
+pipeline run, with start, end and outcome") in a form that needs no updates and records a crash
+by itself; the decision is unchanged. Built in `work/jobs/common.py` (`Run`, `publish`).
+
 ## Alternatives considered
 
 ### Alternative A: keep the first export of each order line
