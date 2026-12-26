@@ -51,20 +51,34 @@ EVENTS_WRITE = {"distribution-mode": "none", "fanout-enabled": "true"}
 
 LINE_KEY = ["order_id", "line_no"]
 LINE_MONEY = "decimal(14,2)"
-IDS_PER_PARTITION = 250_000
+FINGERPRINTS_PER_PARTITION = 1_000_000
 
 
-def repeated_ids(df, col, rows):
-    """Ids of `col` that appear more than once.
+def fingerprint(col):
+    """A 64-bit hash of a column: 8 bytes to shuffle instead of a 36-character id."""
+    return F.xxhash64(col)
 
-    Event ids are almost all unique, so Spark's usual pre-aggregation inside each task merges
-    nothing and only builds a huge in-memory table that spills to disk (runtime_report.md,
-    tuning step 2). Spreading the ids by hash into partitions of ~250,000 first means the
-    counting happens after the shuffle, in pieces that fit in memory.
+
+def repeated_fingerprints(df, col, rows):
+    """Fingerprints of `col` values that appear more than once, as a one-column `_fp` table.
+
+    Two ideas (runtime_report.md, tuning):
+    - Event ids are almost all unique, so Spark's usual pre-aggregation inside each task merges
+      nothing and only builds a huge in-memory table that spills. Spreading the keys by hash
+      into partitions first means the counting happens after the shuffle, in pieces that fit.
+    - Only the 8-byte fingerprint is shuffled, not the id. Two different ids can share a
+      fingerprint (about 3 chances in 10,000 per build at 107 million ids), so every result is
+      a candidate; callers decide on the real ids, and a collision then changes nothing.
     """
-    parts = max(8, rows // IDS_PER_PARTITION)
-    return (df.select(col).repartition(parts, col)
-              .groupBy(col).count().where("count > 1").select(col))
+    parts = max(8, rows // FINGERPRINTS_PER_PARTITION)
+    return (df.select(fingerprint(col).alias("_fp")).repartition(parts, "_fp")
+              .groupBy("_fp").count().where("count > 1").select("_fp"))
+
+
+def having_fingerprint(df, col, fingerprints, how):
+    """Rows of `df` whose `col` fingerprint is ("left_semi") or is not ("left_anti") in the set."""
+    return (df.withColumn("_fp", fingerprint(col))
+              .join(F.broadcast(fingerprints), "_fp", how).drop("_fp"))
 
 
 def describe(spark, text):
@@ -113,15 +127,17 @@ def build_events(spark, bronze, run_id, stats):
     if unknown:
         raise AuditFailed(f"unknown event names, add them to EVENT_TYPES deliberately: {unknown}")
 
-    # F-08: find the duplicated ids cheaply (only ids move), then handle only those rows
+    # F-08: find candidate duplicates cheaply (only 8-byte fingerprints move), then decide on
+    # the real event ids, only for those rows. An id that merely shares a fingerprint has one
+    # copy, rank 1 and one version, so it is kept unchanged.
     describe(spark, "events - find event ids delivered more than once")
-    dup_ids = repeated_ids(events, "event_id", stats["bronze.events"]).cache()
-    stats["events.duplicated_ids"] = dup_ids.count()
+    dup_fps = repeated_fingerprints(events, "event_id", stats["bronze.events"]).cache()
+    dup_fps.count()
 
     content = [c for c in events.columns if not c.startswith("_")]     # all but lineage
     every_copy = Window.partitionBy("event_id")
     first_copy = every_copy.orderBy("_arrival_date", "_source_file")
-    dups = (events.join(F.broadcast(dup_ids), "event_id", "left_semi")
+    dups = (having_fingerprint(events, "event_id", dup_fps, "left_semi")
             .withColumn("_version", F.xxhash64(*content))
             .withColumn("_versions", F.size(F.collect_set("_version").over(every_copy)))
             .withColumn("_copies_received", F.count("*").over(every_copy).cast("int"))
@@ -134,8 +150,9 @@ def build_events(spark, bronze, run_id, stats):
         raise AuditFailed(f"copies of these event ids differ, so they are not plain re-sends "
                           f"(ADR-003); investigate before building: {differing}")
     stats["events.removed_identical_copies"] = dups.where("_rank > 1").count()
+    stats["events.duplicated_ids"] = dups.where("_rank = 2").count()   # ids with 2+ copies
 
-    singles = (events.join(F.broadcast(dup_ids), "event_id", "left_anti")
+    singles = (having_fingerprint(events, "event_id", dup_fps, "left_anti")
                .withColumn("_copies_received", F.lit(1)))
     # the kept copies come out of a shuffle by event id, spread over many partitions and every
     # month; gathered into one partition they make one small file per month, not hundreds
@@ -262,7 +279,13 @@ def check_all(spark, staged, stats):
     stats["silver.events"] = r["rows"]
     if r["rows"] != expected:
         failures.append(f"events: {r['rows']:,} rows, expected bronze - removed = {expected:,}")
-    repeated = repeated_ids(ev, "event_id", r["rows"]).count()
+    # fingerprints first (cheap); only if any repeat, confirm on the real ids of those rows
+    candidates = repeated_fingerprints(ev, "event_id", r["rows"]).cache()
+    repeated = 0
+    if candidates.count():
+        repeated = (having_fingerprint(ev, "event_id", candidates, "left_semi")
+                    .groupBy("event_id").count().where("count > 1").count())
+    candidates.unpersist()
     if repeated:
         failures.append(f"events: {repeated:,} event ids appear more than once")
     if r["no_ts"]:
