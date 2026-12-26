@@ -21,7 +21,7 @@ import time
 from pyspark.sql import Window, functions as F
 from pyspark.sql.functions import partitioning as P
 
-from common import AuditFailed, Run, get_spark, namespace, promote, stage
+from common import AuditFailed, NO_SHUFFLE_WRITE, Run, get_spark, namespace, promote, stage
 
 # F-01: the app clock ran one hour fast from true midnight 1 Mar 2025 to true midnight
 # 1 May 2026. Found on dev bronze (2026-12-25), edges confirmed on the full history: the
@@ -33,6 +33,8 @@ from common import AuditFailed, Run, get_spark, namespace, promote, stage
 APP_CLOCK_LATE_FROM = "2025-03-01 00:00:00"
 APP_CLOCK_LATE_UNTIL = "2026-05-01 00:00:00"
 DOUBLED_HOUR_END = "2026-05-01 01:00:00"
+# purchase clicks of 30 Apr 22:00 - 1 May 01:00 arrive in April or May 2026 (F-09)
+CLICKS_ARRIVE_FROM, CLICKS_ARRIVE_UNTIL = "2026-04-01", "2026-05-31"
 
 # F-04 / ADR-002: one event vocabulary across both storefronts. Unknown names fail the build.
 EVENT_TYPES = {
@@ -47,7 +49,7 @@ EVENT_TYPES = {
 # full history, 2026-12-26), so each task's rows already belong to one month, plus a few to the
 # month before: each task writes one large file per month it meets instead of every row crossing
 # the network first. fanout keeps one file open per month within a task (here usually two).
-EVENTS_WRITE = {"distribution-mode": "none", "fanout-enabled": "true"}
+EVENTS_WRITE = NO_SHUFFLE_WRITE
 
 LINE_KEY = ["order_id", "line_no"]
 LINE_MONEY = "decimal(14,2)"
@@ -118,8 +120,10 @@ def unify_events(spark, bronze):
     return legacy.unionByName(platform)
 
 
-def build_events(spark, bronze, run_id, stats):
-    events = unify_events(spark, bronze)
+def build_events(spark, bronze, run_id, stats, events=None):
+    """`events`: the unified bronze rows to clean; default all of them (the single-month
+    reprocess passes one month's events, with every copy of each, see reprocess_month.py)."""
+    events = unify_events(spark, bronze) if events is None else events
 
     describe(spark, "events - check every event name is known")
     unknown = [r[0] for r in events.where(F.col("event_type").isNull())
@@ -166,8 +170,10 @@ def build_events(spark, bronze, run_id, stats):
 
 # ---- order lines and corrections ------------------------------------------------------------
 
-def build_order_lines(spark, bronze, run_id, stats):
-    raw = spark.table(f"{bronze}.order_lines")
+def build_order_lines(spark, bronze, run_id, stats, raw=None):
+    """`raw`: the bronze export copies to clean; default all of them (the single-month
+    reprocess passes every copy of the lines that may belong to its month)."""
+    raw = spark.table(f"{bronze}.order_lines") if raw is None else raw
 
     # F-07: convert the customer id only after checking every value has the expected shape
     describe(spark, "orders - check customer id shapes")
@@ -195,7 +201,11 @@ def build_order_lines(spark, bronze, run_id, stats):
     in_doubled_hour = app & (recorded >= ts(APP_CLOCK_LATE_UNTIL)) & (recorded < ts(DOUBLED_HOUR_END))
     # purchase clicks around the doubled hour only: a tiny set, broadcast to every task
     describe(spark, "orders - purchase clicks around the end of the app clock fault")
+    # only the arrival months that can hold them (F-09: events arrive at most 4 days late), so
+    # Iceberg reads two months of bronze instead of all of it
     clicks = (unify_events(spark, bronze)
+              .where(F.col("_arrival_date").between(F.lit(CLICKS_ARRIVE_FROM).cast("date"),
+                                                    F.lit(CLICKS_ARRIVE_UNTIL).cast("date")))
               .where((F.col("event_type") == "purchase")
                      & F.col("event_ts").between(ts("2026-04-30 22:00:00"), ts(DOUBLED_HOUR_END)))
               .groupBy("order_id").agg(F.max("event_ts").alias("_click_ts")))

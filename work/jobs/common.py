@@ -144,13 +144,22 @@ class AuditFailed(Exception):
 # the maintenance job's compaction use it too.
 TABLE_PROPERTIES = {"write.parquet.compression-codec": "snappy"}
 
+# Write options for input whose tasks each already hold rows of one month (or nearly): skip
+# Iceberg's shuffle by partition and let each task write its rows straight out. fanout keeps one
+# open file per partition a task meets. Only for such input; otherwise it makes many small files
+# (runtime_report.md, tuning: run 2).
+NO_SHUFFLE_WRITE = {"distribution-mode": "none", "fanout-enabled": "true"}
 
-def stage(df, table, run, reason, partitioned_by=(), write_options=None):
+
+def stage(df, table, run, reason, partitioned_by=(), write_options=None, replace="all"):
     """Write `df` as the new version of `table` on a branch named after the run.
 
     Readers of the table see nothing of it until promote(). Returns the staged version as a
     DataFrame, for the audit. `write_options` are Iceberg write options, e.g.
     {"write-format": "parquet"}; none are used by default.
+    replace="all" replaces the whole table; replace="partitions" replaces only the partitions
+    `df` has rows in and leaves every other partition's files as they are (the single-month
+    reprocess). Check the result with changed_partitions().
     """
     spark = df.sparkSession
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {table.rsplit('.', 1)[0]}")
@@ -168,8 +177,19 @@ def stage(df, table, run, reason, partitioned_by=(), write_options=None):
         write = write.option(key, value)
     for key, value in run.snapshot_properties(reason).items():
         write = write.option(f"snapshot-property.{key}", value)
-    write.overwrite(F.lit(True))
+    if replace == "partitions":
+        write.overwritePartitions()
+    else:
+        write.overwrite(F.lit(True))
     return spark.table(f"{table}.branch_{branch}")
+
+
+def changed_partitions(spark, table, run):
+    """How many partitions the run's staged version changed, from the table's own history (the
+    snapshot summary Iceberg writes with every commit)."""
+    row = spark.sql(f"""SELECT s.summary FROM {table}.snapshots s JOIN {table}.refs r
+                        ON s.snapshot_id = r.snapshot_id WHERE r.name = 'audit_{run.id}'""").first()
+    return int(row["summary"].get("changed-partition-count", "-1"))
 
 
 def promote(spark, table, run):

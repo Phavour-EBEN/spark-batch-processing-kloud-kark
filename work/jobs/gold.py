@@ -34,7 +34,16 @@ import time
 
 from pyspark.sql import functions as F, types as T
 
+from pyspark.sql.functions import partitioning as P
+
 from common import AuditFailed, Run, get_spark, namespace, promote, stage
+
+# by month, so the single-month reprocess can replace one month's hours and leave the rest; small
+# files (~5,000 rows a month), but the table is read whole only by promo_performance (ADR-004)
+def hourly_partitions():                                # a function: a column needs a live session
+    return [P.months("activity_date")]
+
+
 
 RESELLER_ID = 100001                                    # ADR-002: out of the lift, in the totals
 COMPARISON_WEEKS = (-4, -3, -2, -1, 1, 2, 3, 4)         # same weekday and hours, within 4 weeks
@@ -64,8 +73,11 @@ def describe(spark, text):
 
 # ---- step 1: activity per hour and category -------------------------------------------------
 
-def hourly_activity(spark, silver, run_id):
+def hourly_activity(spark, silver, run_id, events=None, lines=None):
     """One pass over silver: counts and money per hour, category ('ALL' too) and reseller flag.
+
+    `events`, `lines`: the silver rows to summarise; default all (the single-month reprocess
+    passes one month's).
 
     GROUPING SETS computes the per-category rows and the whole-store rows in the same pass. The
     whole store is not the sum of the categories: searches have no product, and an order with
@@ -73,8 +85,8 @@ def hourly_activity(spark, silver, run_id):
     little: they collapse into a few hour totals inside each task. Measured, 2026-12-26.)
     """
     spark.table(f"{silver}.products").select("product_id", "category").createOrReplaceTempView("g_products")
-    spark.table(f"{silver}.events").createOrReplaceTempView("g_events")
-    spark.table(f"{silver}.order_lines").createOrReplaceTempView("g_lines")
+    (spark.table(f"{silver}.events") if events is None else events).createOrReplaceTempView("g_events")
+    (spark.table(f"{silver}.order_lines") if lines is None else lines).createOrReplaceTempView("g_lines")
     by_hour = "GROUP BY GROUPING SETS ((hour_start, reseller, category), (hour_start, reseller))"
     keep = "WHERE whole_store = 1 OR product_category IS NOT NULL"   # rows without a product: store only
     label = "CASE WHEN whole_store = 1 THEN 'ALL' ELSE product_category END AS category"
@@ -252,17 +264,22 @@ def promo_performance(spark, silver, hourly, run_id):
 
 # ---- checks on the staged versions -----------------------------------------------------------
 
-def check_gold(spark, silver, staged, stats):
-    """Return the failed checks; gold must reconcile to silver exactly."""
+def check_gold(spark, silver, staged, stats, month=None):
+    """Return the failed checks; gold must reconcile to silver exactly.
+
+    `month` (start, end) dates: reconcile only that month's hours with that month of silver
+    (the single-month reprocess); an order falls in one hour, so the month's sums must match."""
     failures = []
     describe(spark, "check - hourly activity reconciles to silver")
-    store = staged["hourly_activity"].where("category = 'ALL'")
+    between = lambda col: (F.lit(True) if month is None
+                           else (F.col(col) >= F.lit(month[0])) & (F.col(col) < F.lit(month[1])))
+    store = staged["hourly_activity"].where("category = 'ALL'").where(between("activity_date"))
     got = store.agg(*[F.sum(c).alias(c) for c in EVENT_COUNTS],
                     F.sum("orders").alias("orders"), F.sum("revenue_net_ghs").alias("revenue_net_ghs"),
                     F.sum("revenue_net_before_corrections_ghs").alias("before")).first()
-    ev = spark.table(f"{silver}.events").agg(
+    ev = spark.table(f"{silver}.events").where(between("event_date")).agg(
         *[F.count_if(F.col("event_type") == t).alias(n) for n, t in EVENT_COUNTS.items()]).first()
-    ol = spark.table(f"{silver}.order_lines").agg(
+    ol = spark.table(f"{silver}.order_lines").where(between("order_date")).agg(
         F.countDistinct("order_id").alias("orders"), F.sum("line_net_ghs").alias("revenue_net_ghs"),
         F.sum(F.expr(NET_BEFORE_CORRECTIONS)).alias("before")).first()
     expected = {**{n: ev[n] for n in EVENT_COUNTS}, "orders": ol["orders"],
@@ -313,7 +330,7 @@ def main():
         t = time.time()
         describe(spark, "stage hourly_activity (the one pass over silver)")
         staged["hourly_activity"] = stage(hourly_activity(spark, silver, run.id),
-                                          f"{gold}.hourly_activity", run, reason)
+                                          f"{gold}.hourly_activity", run, reason, hourly_partitions())
         stats["hourly_activity.stage_seconds"] = round(time.time() - t)
         print(f"1 staged {gold}.hourly_activity ({time.time() - t:.1f}s)")
 
