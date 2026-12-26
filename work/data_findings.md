@@ -276,6 +276,25 @@ distort, by how much, and whether anything would warn a reader that the number i
 - **Residual risk:** an event arriving more than the allowed number of days late is missed by a monthly
   rerun (it is still picked up by a full rebuild). The maximum lateness is measured on the full history
   and the margin set above it.
+- **Update 2026-12-26, measured on the full history (silver, after identical re-sends were removed):**
+
+  | New platform, days late | Events | Share |
+  |---|---|---|
+  | 0 | 62,906,408 | 87.18% |
+  | 1 | 7,927,800 | 10.99% |
+  | 2 | 1,054,617 | 1.46% |
+  | 3 | 266,787 | 0.37% |
+  | 4 | 37 | 0.00% |
+  | 5 or more | 0 | 0% |
+
+  By month: 99.52% of new-platform and 99.55% of old-platform events arrive in the month they
+  happened; the rest (345,611 and 158,061) arrive in the **next** month, never later. Re-sent copies
+  (F-08) arrive up to seven days after the first copy, which is always kept, so a missed late copy
+  changes only the copy count, not the events. Order lines: 95.66% are exported on the 2nd of the
+  following month; 4.34% (220,811 lines, all November 2025) came again in the 5 January 2026
+  re-export (F-02), so an order month cannot be found from export dates alone.
+  **Margin set:** a month's event reprocess reads that month's arrivals plus the first **7 days** of the
+  next month (the latest real event is 4 days late; 7 also covers the re-sends).
 
 ### F-10: Browsing sessions that cross midnight at the edges of the history and of each platform — Severity: Low
 

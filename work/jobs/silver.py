@@ -42,6 +42,13 @@ EVENT_TYPES = {
                  "search": "search", "wishlist": "wishlist"},
 }
 
+# Write silver.events without Iceberg's shuffle by month. Bronze is stored by arrival month and
+# 99.5% of events arrive in the month they happened, the rest in the next month (measured on the
+# full history, 2026-12-26), so each task's rows already belong to one month, plus a few to the
+# month before: each task writes one large file per month it meets instead of every row crossing
+# the network first. fanout keeps one file open per month within a task (here usually two).
+EVENTS_WRITE = {"distribution-mode": "none", "fanout-enabled": "true"}
+
 LINE_KEY = ["order_id", "line_no"]
 LINE_MONEY = "decimal(14,2)"
 IDS_PER_PARTITION = 250_000
@@ -130,7 +137,9 @@ def build_events(spark, bronze, run_id, stats):
 
     singles = (events.join(F.broadcast(dup_ids), "event_id", "left_anti")
                .withColumn("_copies_received", F.lit(1)))
-    kept = dups.where("_rank = 1").drop("_version", "_versions", "_rank")
+    # the kept copies come out of a shuffle by event id, spread over many partitions and every
+    # month; gathered into one partition they make one small file per month, not hundreds
+    kept = dups.where("_rank = 1").drop("_version", "_versions", "_rank").coalesce(1)
     return (singles.unionByName(kept)
             .withColumn("event_date", F.to_date("event_ts"))
             .withColumn("_run_id", F.lit(run_id))
@@ -356,16 +365,16 @@ def main():
         print(f"1 rules prepared, duplicates and corrections sorted ({time.time() - t:.1f}s)")
 
         reason = f"silver {args.scope} build"
-        plan = [("events", events, f"{silver}.events", [P.months("event_date")]),
-                ("order_lines", lines, f"{silver}.order_lines", [P.months("order_date")]),
-                ("products", products, f"{silver}.products", []),
-                ("promotions", promotions, f"{silver}.promotions", []),
-                ("rejected_corrections", rejected, f"{audit}.rejected_corrections", [])]
+        plan = [("events", events, f"{silver}.events", [P.months("event_date")], EVENTS_WRITE),
+                ("order_lines", lines, f"{silver}.order_lines", [P.months("order_date")], None),
+                ("products", products, f"{silver}.products", [], None),
+                ("promotions", promotions, f"{silver}.promotions", [], None),
+                ("rejected_corrections", rejected, f"{audit}.rejected_corrections", [], None)]
         staged = {}
-        for name, df, table, spec in plan:
+        for name, df, table, spec, options in plan:
             t = time.time()
             describe(spark, f"stage {name}")
-            staged[name] = stage(df, table, run, reason, spec)
+            staged[name] = stage(df, table, run, reason, spec, options)
             stats[f"{name}.stage_seconds"] = round(time.time() - t)
             print(f"2 staged {table:40} ({time.time() - t:.1f}s)")
 
@@ -376,7 +385,7 @@ def main():
         if failures:
             raise AuditFailed(f"{len(failures)} check(s) failed; nothing went live, the branches "
                               f"audit_{run.id} are kept for inspection:\n  " + "\n  ".join(failures))
-        for name, _, table, _ in plan:
+        for name, _, table, _, _ in plan:
             promote(spark, table, run)
         print("4 all checks passed; every table went live together")
         stats["total.seconds"] = round(time.time() - t_run)
