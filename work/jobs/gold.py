@@ -69,7 +69,8 @@ def hourly_activity(spark, silver, run_id):
 
     GROUPING SETS computes the per-category rows and the whole-store rows in the same pass. The
     whole store is not the sum of the categories: searches have no product, and an order with
-    lines in two categories is one order, not two.
+    lines in two categories is one order, not two. (Copying the event rows per grouping costs
+    little: they collapse into a few hour totals inside each task. Measured, 2026-12-26.)
     """
     spark.table(f"{silver}.products").select("product_id", "category").createOrReplaceTempView("g_products")
     spark.table(f"{silver}.events").createOrReplaceTempView("g_events")
@@ -88,24 +89,38 @@ def hourly_activity(spark, silver, run_id):
                 FROM g_events e LEFT JOIN g_products p ON e.product_id = p.product_id)
           {by_hour}) {keep}""")
 
-    money = lambda expr, name: f"CAST(sum({expr}) AS {GHS}) AS {name}"
-    by_status = lambda s: f"CASE WHEN status = '{s}' THEN line_net_ghs ELSE 0 END"
+    # Orders, in two steps (runtime_report.md, tuning): first one row per order, per category and
+    # for the whole store; then count those rows. count(DISTINCT) under GROUPING SETS made Spark
+    # copy every line once per grouping and per distinct/non-distinct aggregate, and was the
+    # slowest part of gold. Each order has exactly one time (checked: 0 of 2.9 million orders
+    # have two), so an order falls in one hour and counting rows is exact. Money is added up as
+    # whole pesewas (64-bit integers; sums of decimals past 18 digits use slow arithmetic) and
+    # turned back into cedis by exact decimal division only on the small result.
+    pesewas = lambda expr: f"CAST(({expr}) * 100 AS BIGINT)"
+    by_status = lambda s: f"CASE WHEN status = '{s}' THEN net_p ELSE 0 END"
+    cedis = lambda col: f"CAST(CAST(sum({col}) AS DECIMAL(20,0)) / 100 AS {GHS}) AS {col[:-2]}_ghs"
+    sums = ["revenue_gross_p", "revenue_net_p", "revenue_net_before_corrections_p",
+            "revenue_cancelled_p", "revenue_returned_p", "revenue_pending_p"]
     orders = spark.sql(f"""
-        SELECT hour_start, reseller, {label}, {', '.join(ORDER_MEASURES)} FROM (
+        SELECT hour_start, reseller, {label}, count(*) AS orders, sum(n_lines) AS order_lines,
+               sum(n_units) AS units, {', '.join(cedis(c) for c in sums)}
+        FROM (
           SELECT hour_start, reseller, category AS product_category, grouping(category) AS whole_store,
-                 count(DISTINCT order_id) AS orders, count(*) AS order_lines, sum(quantity) AS units,
-                 {money('line_gross_ghs', 'revenue_gross_ghs')},
-                 {money('line_net_ghs', 'revenue_net_ghs')},
-                 {money('net_before', 'revenue_net_before_corrections_ghs')},
-                 {money(by_status('cancelled'), 'revenue_cancelled_ghs')},
-                 {money(by_status('returned'), 'revenue_returned_ghs')},
-                 {money(by_status('pending'), 'revenue_pending_ghs')}
+                 count(*) AS n_lines, sum(quantity) AS n_units,
+                 sum(gross_p) AS revenue_gross_p, sum(net_p) AS revenue_net_p,
+                 sum(before_p) AS revenue_net_before_corrections_p,
+                 sum({by_status('cancelled')}) AS revenue_cancelled_p,
+                 sum({by_status('returned')}) AS revenue_returned_p,
+                 sum({by_status('pending')}) AS revenue_pending_p
           FROM (SELECT /*+ BROADCAST(p) */ date_trunc('HOUR', o.order_ts) AS hour_start,
                        coalesce(o.customer_id = {RESELLER_ID}, false) AS reseller,
-                       p.category, o.order_id, o.quantity, o.status, o.line_gross_ghs, o.line_net_ghs,
-                       {NET_BEFORE_CORRECTIONS} AS net_before
+                       p.category, o.order_id, o.quantity, o.status,
+                       {pesewas('o.line_gross_ghs')} AS gross_p, {pesewas('o.line_net_ghs')} AS net_p,
+                       {pesewas(NET_BEFORE_CORRECTIONS)} AS before_p
                 FROM g_lines o LEFT JOIN g_products p ON o.product_id = p.product_id)
-          {by_hour}) {keep}""")
+          GROUP BY GROUPING SETS ((hour_start, reseller, category, order_id), (hour_start, reseller, order_id)))
+        {keep}
+        GROUP BY hour_start, reseller, product_category, whole_store""")
 
     measures = list(EVENT_COUNTS) + ORDER_MEASURES
     zero_if_none = lambda m: F.coalesce(F.col(m), F.lit(0)).cast(GHS if m.endswith("_ghs") else "long").alias(m)
